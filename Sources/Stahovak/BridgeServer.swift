@@ -238,6 +238,21 @@ final class BridgeSession: @unchecked Sendable {
 
     /// `into` = cílová složka (Dropbox); bez ní se stahuje do dočasné složky a soubor se pak posílá iPhonu.
     static func runYtDlp(_ link: String, audio: Bool, into target: URL? = nil) -> DLResult {
+        let saved = UserDefaults.standard.string(forKey: "cookies") ?? "none"
+        let first = runYtDlpOnce(link, audio: audio, into: target, cookies: saved == "none" ? nil : saved)
+        // věkem omezené video: zkusit cookies z prohlížečů na Macu
+        guard case .failure(let msg) = first, saved == "none", CookieSource.needsLogin(msg) else { return first }
+        for c in CookieSource.fallbackOrder {
+            let r = runYtDlpOnce(link, audio: audio, into: target, cookies: c.rawValue)
+            if case .success = r {
+                UserDefaults.standard.set(c.rawValue, forKey: "lastWorkingCookies")
+                return r
+            }
+        }
+        return .failure("Video chce přihlášení. Na Macu se přihlas na YouTube v Chrome nebo Safari.")
+    }
+
+    private static func runYtDlpOnce(_ link: String, audio: Bool, into target: URL?, cookies: String?) -> DLResult {
         guard let ytdlp = find("yt-dlp") else { return .failure("Na Macu chybi yt-dlp") }
         let tmp = target ?? FileManager.default.temporaryDirectory
             .appendingPathComponent("stahovak-\(UUID().uuidString)")
@@ -260,9 +275,7 @@ final class BridgeSession: @unchecked Sendable {
             args += ["-f", "bv*[vcodec^=avc1]+ba[acodec^=mp4a]/bv*+ba/b",
                      "-S", "vcodec:h264,res,acodec:m4a", "--merge-output-format", "mp4"]
         }
-        if let c = UserDefaults.standard.string(forKey: "cookies"), c != "none" {
-            args += ["--cookies-from-browser", c]
-        }
+        if let cookies { args += ["--cookies-from-browser", cookies] }
         args.append(link)
 
         let p = Process()

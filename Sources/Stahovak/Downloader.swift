@@ -55,6 +55,41 @@ enum CookieSource: String, CaseIterable, Identifiable {
     var short: String {
         self == .none ? "BEZ COOKIES" : rawValue.uppercased()
     }
+
+    private var appNames: [String] {
+        switch self {
+        case .none: return []
+        case .safari: return ["Safari.app"]
+        case .chrome: return ["Google Chrome.app"]
+        case .firefox: return ["Firefox.app"]
+        case .brave: return ["Brave Browser.app"]
+        }
+    }
+
+    var isInstalled: Bool {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return appNames.contains { n in
+            ["/Applications/", home + "/Applications/"].contains { FileManager.default.fileExists(atPath: $0 + n) }
+        }
+    }
+
+    /// Prohlížeče k automatickému zkusu, když web chce přihlášení. Naposledy úspěšný jde první.
+    static var fallbackOrder: [CookieSource] {
+        var order: [CookieSource] = [.chrome, .safari, .brave, .firefox].filter(\.isInstalled)
+        if let last = CookieSource(rawValue: UserDefaults.standard.string(forKey: "lastWorkingCookies") ?? ""),
+           let i = order.firstIndex(of: last) {
+            order.remove(at: i)
+            order.insert(last, at: 0)
+        }
+        return order
+    }
+
+    /// Typické hlášky yt-dlp, když video bez přihlášení nejde (věk, bot kontrola, soukromé).
+    static func needsLogin(_ line: String) -> Bool {
+        let l = line.lowercased()
+        return l.contains("--cookies-from-browser or --cookies") || l.contains("sign in to confirm")
+            || l.contains("login required") || l.contains("requires authentication")
+    }
 }
 
 enum Tools {
@@ -124,6 +159,7 @@ final class Downloader: ObservableObject {
 
     private let box = ProcBox()
     private var cancelled = false
+    private var sawLoginWall = false
 
     static let supportedHosts = ["youtube.com", "youtu.be", "x.com", "twitter.com", "instagram.com",
                                  "facebook.com", "fb.watch", "threads.net", "threads.com"]
@@ -197,7 +233,23 @@ final class Downloader: ObservableObject {
             }
             if await tryYtDlp(link) { return finish() }
             if cancelled { return }
-            if mode == .video && !isThreads {
+            // věkem omezené nebo jinak zamčené video: zkusit cookies z prohlížečů, kde jsi přihlášený
+            if sawLoginWall && cookies == .none {
+                for c in CookieSource.fallbackOrder {
+                    appendLog("Web chce přihlášení, zkouším \(c.label.lowercased())…")
+                    status = "Chce přihlášení, zkouším \(c.short)…"
+                    if await tryYtDlp(link, cookies: c) {
+                        UserDefaults.standard.set(c.rawValue, forKey: "lastWorkingCookies")
+                        return finish()
+                    }
+                    if cancelled { return }
+                }
+                status = "Video chce přihlášení. Přihlas se na webu v Chrome nebo Safari a zkus to znovu."
+                NSSound(named: "Basso")?.play()
+                return
+            }
+            let isYouTube = link.contains("youtube.com") || link.contains("youtu.be")
+            if mode == .video && !isThreads && !isYouTube {
                 if await tryGalleryDl(link) { return finish() }
             }
             if !cancelled {
@@ -230,7 +282,8 @@ final class Downloader: ObservableObject {
         cookies == .none ? [] : ["--cookies-from-browser", cookies.rawValue]
     }
 
-    private func tryYtDlp(_ link: String) async -> Bool {
+    private func tryYtDlp(_ link: String, cookies override: CookieSource? = nil) async -> Bool {
+        sawLoginWall = false
         guard let ytdlp = Tools.find("yt-dlp") else {
             appendLog("yt-dlp nenalezen. Spusť: brew install yt-dlp ffmpeg gallery-dl")
             return false
@@ -251,7 +304,11 @@ final class Downloader: ObservableObject {
         case .audio:
             args += ["-x", "--audio-format", "mp3", "--audio-quality", "0"]
         }
-        args += cookieArgs
+        if let override, override != .none {
+            args += ["--cookies-from-browser", override.rawValue]
+        } else {
+            args += cookieArgs
+        }
         args.append(link)
         return await run(ytdlp, args) == 0 && !cancelled
     }
@@ -415,6 +472,10 @@ final class Downloader: ObservableObject {
         } else if line.hasPrefix("/") {
             // gallery-dl vypisuje cesty stažených souborů
             lastFile = URL(fileURLWithPath: line.trimmingCharacters(in: .whitespaces))
+        }
+        if CookieSource.needsLogin(line) { sawLoginWall = true }
+        if line.contains("Operation not permitted") && line.lowercased().contains("safari") {
+            appendLog("Safari cookies potřebují pro Stahovák Full Disk Access (Nastavení systému › Soukromí a zabezpečení).")
         }
         appendLog(line)
     }
